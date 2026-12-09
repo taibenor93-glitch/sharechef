@@ -1,4 +1,6 @@
 import { useEffect, useState } from 'react'
+import { Capacitor } from '@capacitor/core'
+import { APP_STORE_URL, OPEN_APP_PLUS_URL, PLUS_WEB_PRICE, isAppleMobileBrowser } from '../lib/webUpgrade'
 import { buyPlus, getPlusPrice, restorePlus, PRIVACY_URL, TERMS_URL } from '../lib/purchases'
 import type { PurchaseOutcome } from '../lib/purchases'
 
@@ -23,7 +25,90 @@ type Props = {
  * Apple review requirements covered here: price and period, auto-renew
  * disclosure, Restore Purchases, Terms of Use and Privacy Policy links.
  */
-export function UpgradeSheet({ limit, userId, onClose, onUnlocked, onNeedSignIn, headline }: Props) {
+export function UpgradeSheet(props: Props) {
+  // Plus can only be bought through Apple in-app purchase. On the web there is
+  // no App Store to talk to, so send the user to the iPhone app instead of
+  // showing a buy button that can never work.
+  if (!Capacitor.isNativePlatform()) return <WebUpgradeSheet {...props} />
+  return <NativeUpgradeSheet {...props} />
+}
+
+const backdropStyle = {
+  position: 'fixed', inset: 0, zIndex: 60, display: 'flex',
+  alignItems: 'center', justifyContent: 'center',
+  background: 'rgba(20, 4, 17, 0.72)', padding: 16,
+} as const
+
+const panelStyle = {
+  width: '100%', maxWidth: 420, borderRadius: 18, padding: '28px 24px',
+  background: '#2D0826', border: `1px solid ${GOLD}`,
+  color: '#F6EDF3', textAlign: 'center',
+} as const
+
+/** Web paywall: the free cooks are used, here is Plus, get it in the iPhone app. */
+function WebUpgradeSheet({ limit, onClose, headline }: Props) {
+  const onAppleMobile = typeof navigator !== 'undefined'
+    && isAppleMobileBrowser(navigator.userAgent, navigator.maxTouchPoints ?? 0)
+  return (
+    <div role="dialog" aria-modal="true" aria-label="ShareChef Plus" style={backdropStyle}>
+      <div style={panelStyle}>
+        <div style={{ color: GOLD, letterSpacing: 2, fontSize: 12, marginBottom: 10 }}>SHARECHEF PLUS</div>
+        <h2 style={{ margin: '0 0 10px', fontSize: 22, lineHeight: 1.25 }}>
+          {headline ?? <>You&apos;ve used your {limit} free cooks this month</>}
+        </h2>
+        <p style={{ margin: '0 0 6px', fontSize: 28, fontWeight: 700, color: GOLD }} data-testid="plus-price">
+          {PLUS_WEB_PRICE}<span style={{ fontSize: 15, fontWeight: 400, color: '#F6EDF3' }}> / month</span>
+        </p>
+        <p style={{ margin: '0 0 18px', opacity: 0.9, fontSize: 15, lineHeight: 1.5 }}>
+          Plus gives you unlimited cooks with Micheli. You subscribe in the
+          ShareChef iPhone app.
+        </p>
+        <a
+          href={APP_STORE_URL}
+          target="_blank"
+          rel="noreferrer"
+          style={{
+            display: 'block', width: '100%', boxSizing: 'border-box', padding: '14px 16px',
+            borderRadius: 12, background: GOLD, color: '#2D0826', fontSize: 16,
+            fontWeight: 700, textDecoration: 'none',
+          }}
+        >
+          Get Plus in the iPhone app
+        </a>
+        {onAppleMobile && (
+          <a
+            href={OPEN_APP_PLUS_URL}
+            style={{ display: 'block', marginTop: 10, color: GOLD, fontSize: 14 }}
+          >
+            Already have the app? Open it
+          </a>
+        )}
+        <p style={{ margin: '14px 0 0', fontSize: 13, opacity: 0.85, lineHeight: 1.5 }}>
+          In the app, sign in with the same email you use here, then tap
+          Get Plus. Plus then works here on the web too.
+        </p>
+        <button
+          type="button"
+          onClick={onClose}
+          style={{
+            marginTop: 12, background: 'none', border: 'none', color: '#F6EDF3',
+            opacity: 0.75, fontSize: 14, cursor: 'pointer', textDecoration: 'underline',
+          }}
+        >
+          Not tonight
+        </button>
+        <p style={{ margin: '14px 0 0', fontSize: 12, opacity: 0.6, lineHeight: 1.5 }}>
+          Your free plan stays. Free cooks reset on the 1st.
+          <br />
+          {PLUS_WEB_PRICE} per month, billed to your Apple ID. Renews automatically
+          until cancelled in your App Store settings.
+        </p>
+      </div>
+    </div>
+  )
+}
+
+function NativeUpgradeSheet({ limit, userId, onClose, onUnlocked, onNeedSignIn, headline }: Props) {
   const [price, setPrice] = useState<string>('$9.99')
   const [busy, setBusy] = useState<'buy' | 'restore' | null>(null)
   const [note, setNote] = useState<string | null>(null)
