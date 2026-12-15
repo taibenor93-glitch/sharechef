@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { Session } from '@supabase/supabase-js'
 import { supabase } from '../lib/supabaseClient'
+import { guardInstallChannel } from '../lib/installGuard'
 
 const GUEST_KEY = 'sharechef_guest'
 const PENDING_PROFILE_KEY = 'sharechef_pending_profile'
@@ -83,7 +84,9 @@ export function useAuth() {
   useEffect(() => {
     let alive = true
 
-    supabase.auth.getSession().then(({ data }) => {
+    // A new install over another build (TestFlight <-> App Store) keeps the old
+    // login; drop it before reading the session so the app starts at sign-up.
+    guardInstallChannel().then(() => supabase.auth.getSession()).then(({ data }) => {
       if (!alive) return
       setSession(data.session ?? null)
       setLoading(false)
