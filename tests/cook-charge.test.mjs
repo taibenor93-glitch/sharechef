@@ -43,13 +43,14 @@ const say = (ws, who, text) => ws.send(JSON.stringify(
 ))
 
 // ── Fake cooks table + identity ──────────────────────────────────────────────
-const SAME_COOK_WINDOW_MS = 10 * 60 * 1000
-let cooks = []          // { userId, at }
+let cooks = []          // { id, userId, at }
+let cookIds = {}        // cook_sessions.cook_id per user
+const row = (c) => (c ? { id: c.id, startedAt: c.at } : null)
 let now = Date.now()
 let plan = 'free'
 let cookState = null
 function resetWorld() {
-  cooks = []; now = Date.now(); plan = 'free'; cookState = null; openaiConnections = 0
+  cooks = []; cookIds = {}; now = Date.now(); plan = 'free'; cookState = null; openaiConnections = 0
   openaiScript = async () => {}
 }
 __test.setVoiceSeams({
@@ -57,9 +58,12 @@ __test.setVoiceSeams({
   loadProfile: async (token) => ({ id: `user-${token}`, plan, has_met_micheli: true }),
   loadCookState: async () => cookState,
   loadMemory: async () => null,
-  hasRecentCook: async (userId) => cooks.some((c) => c.userId === userId && now - c.at < SAME_COOK_WINDOW_MS),
+  findCook: async (id, userId) => row(cooks.find((c) => c.id === id && c.userId === userId)),
+  lastCook: async (userId) => row(cooks.filter((c) => c.userId === userId).pop()),
+  loadCookId: async (userId) => cookIds[userId] ?? null,
+  saveCookId: async (userId, id) => { cookIds[userId] = id },
   monthlyCookCount: async (userId) => cooks.filter((c) => c.userId === userId).length,
-  recordCook: async (userId) => { cooks.push({ userId, at: now }) },
+  recordCook: async (id, userId) => { if (!cooks.some((c) => c.id === id)) cooks.push({ id, userId, at: now }); return true },
   realtimeUrl: () => 'ws://127.0.0.1:3121',
 })
 
@@ -141,7 +145,7 @@ const closed = (ws) => new Promise((r) => (ws.readyState === WebSocket.CLOSED ? 
 {
   resetWorld()
   now = Date.now()
-  cooks = [1, 2, 3].map(() => ({ userId: 'user-a', at: now - 60 * 60 * 1000 }))
+  cooks = [1, 2, 3].map((id) => ({ id, userId: 'user-a', at: now - 60 * 60 * 1000 }))
   const { ws, got } = await openSession()
   await closed(ws)
   check('a free user with 3 cooks used gets the paywall', got.some((m) => m.type === 'sc.limit' && m.used === 3))
@@ -149,24 +153,26 @@ const closed = (ws) => new Promise((r) => (ws.readyState === WebSocket.CLOSED ? 
   check('...and no 4th cook is charged', cooks.length === 3)
 }
 
-// 7. Automatic reconnect mid-cook never charges.
+// 7. Automatic reconnect to a cook that is already counted never charges again.
 {
   resetWorld()
+  cooks = [{ id: 'cook-1', userId: 'user-a', at: now - 15 * 60 * 1000 }]; cookIds = { 'user-a': 'cook-1' }
   openaiScript = async (ws) => { say(ws, 'user', 'Still here') }
   const { ws } = await openSession({ isReconnect: true })
   await sleep(150)
-  check('an automatic reconnect charges no cook', cooks.length === 0, `${cooks.length} charged`)
+  check('an automatic reconnect to a counted cook charges nothing more', cooks.length === 1, `${cooks.length} charged`)
   ws.close(); await sleep(50)
 }
 
-// 8. Resuming a saved cook never charges.
+// 8. Resuming a saved cook that is already counted never charges again.
 {
   resetWorld()
+  cooks = [{ id: 'cook-1', userId: 'user-a', at: now - 15 * 60 * 1000 }]; cookIds = { 'user-a': 'cook-1' }
   cookState = { lines: [{ who: 'user', text: 'rice' }], updated_at: new Date().toISOString(), language: null }
   openaiScript = async (ws) => { say(ws, 'user', 'Where were we?') }
   const { ws } = await openSession()
   await sleep(150)
-  check('resuming a saved cook charges no cook', cooks.length === 0, `${cooks.length} charged`)
+  check('resuming a counted cook charges nothing more', cooks.length === 1, `${cooks.length} charged`)
   ws.close(); await sleep(50)
 }
 
@@ -175,7 +181,7 @@ const closed = (ws) => new Promise((r) => (ws.readyState === WebSocket.CLOSED ? 
 {
   resetWorld()
   plan = 'plus'
-  cooks = [1, 2, 3, 4].map(() => ({ userId: 'user-a', at: Date.now() - 60 * 60 * 1000 }))
+  cooks = [1, 2, 3, 4].map((id) => ({ id, userId: 'user-a', at: Date.now() - 60 * 60 * 1000 }))
   openaiScript = async (ws) => { say(ws, 'user', 'Hi') }
   const { ws, got } = await openSession()
   await sleep(150)

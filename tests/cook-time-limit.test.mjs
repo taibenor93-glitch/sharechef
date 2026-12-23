@@ -62,10 +62,12 @@ const say = (ws, who, text) => ws.send(JSON.stringify(
 
 // ── World ────────────────────────────────────────────────────────────────────
 let cooks = []
+let cookIds = {}
+const row = (c) => (c ? { id: c.id, startedAt: c.at } : null)
 let plan = 'free'
 let cookState = null
 function reset({ script = async (ws) => { say(ws, 'user', 'I have rice') }, responseMs = 20 } = {}) {
-  cooks = []; plan = 'free'; cookState = null
+  cooks = []; cookIds = {}; plan = 'free'; cookState = null
   fake = { connections: 0, responses: [], forwarded: [], sessionUpdate: null, script, responseMs }
 }
 __test.setVoiceSeams({
@@ -73,13 +75,12 @@ __test.setVoiceSeams({
   loadProfile: async (token) => ({ id: `user-${token}`, plan, has_met_micheli: true, language: null }),
   loadCookState: async () => cookState,
   loadMemory: async () => null,
-  hasRecentCook: async (userId) => cooks.some((c) => c.userId === userId && Date.now() - c.at < 10 * 60 * 1000),
+  findCook: async (id, userId) => row(cooks.find((c) => c.id === id && c.userId === userId)),
+  lastCook: async (userId) => row(cooks.filter((c) => c.userId === userId).pop()),
+  loadCookId: async (userId) => cookIds[userId] ?? null,
+  saveCookId: async (userId, id) => { cookIds[userId] = id },
   monthlyCookCount: async (userId) => cooks.filter((c) => c.userId === userId).length,
-  recordCook: async (userId) => { cooks.push({ userId, at: Date.now() }) },
-  lastCookStart: async (userId) => {
-    const mine = cooks.filter((c) => c.userId === userId)
-    return mine.length ? mine[mine.length - 1].at : null
-  },
+  recordCook: async (id, userId) => { if (!cooks.some((c) => c.id === id)) cooks.push({ id, userId, at: Date.now() }); return true },
   realtimeUrl: () => 'ws://127.0.0.1:3131',
 })
 const srv = __test.server.listen(3130)
@@ -160,7 +161,7 @@ const has = (got, type) => got.find((m) => m.type === type)
 // 5. The clock belongs to the cook: a reconnect 22 "minutes" in keeps the time used.
 {
   reset()
-  cooks = [{ userId: 'user-a', at: Date.now() - 22 * MIN }]
+  cooks = [{ id: 'cook-1', userId: 'user-a', at: Date.now() - 22 * MIN }]; cookIds = { 'user-a': 'cook-1' }
   const t0 = Date.now()
   const { ws, got } = await openSession({ isReconnect: true })
   await sleep(5 * MIN + 150)
@@ -176,7 +177,7 @@ const has = (got, type) => got.find((m) => m.type === type)
 // 6. Resuming a saved cook past the limit ends it right away, with the message.
 {
   reset()
-  cooks = [{ userId: 'user-a', at: Date.now() - 30 * MIN }]
+  cooks = [{ id: 'cook-1', userId: 'user-a', at: Date.now() - 30 * MIN }]; cookIds = { 'user-a': 'cook-1' }
   cookState = { lines: [{ who: 'user', text: 'rice' }], updated_at: new Date().toISOString(), language: null }
   const { ws, got } = await openSession()
   await sleep(150)

@@ -1,5 +1,6 @@
 import express from 'express'
 import cors from 'cors'
+import { randomUUID } from 'node:crypto'
 import dotenv from 'dotenv'
 import { createServer } from 'http'
 import { WebSocketServer, WebSocket } from 'ws'
@@ -594,18 +595,50 @@ async function monthlyCookCount(userId, guestId) {
 // of the previous one: free users were losing 2 of their 3 cooks to one hiccup.
 const SAME_COOK_WINDOW_MS = 10 * 60 * 1000
 
-async function hasRecentCook(userId, guestId) {
+// Every cook has its own id: the primary key of its `cooks` row, and also the
+// `cook_sessions.cook_id` of the person cooking. The id is saved when the cook
+// starts; the `cooks` row is written only when the user first speaks. So "was
+// this cook counted?" is a fact we can look up on any connection, and the
+// primary key makes counting the same cook twice impossible.
+//
+// Lookups return the row, null when there is none, undefined when we could not
+// tell (database trouble).
+const toCook = (row) => (row ? { id: row.id, startedAt: new Date(row.started_at).getTime() } : null)
+
+async function findCook(cookId, userId) {
   const db = cooksClient()
-  if (!db || (!userId && !guestId)) return false
+  if (!db || !cookId || !userId) return undefined
   try {
-    const since = new Date(Date.now() - SAME_COOK_WINDOW_MS).toISOString()
-    let q = db.from('cooks').select('id', { count: 'exact', head: true }).gte('started_at', since)
-    q = userId ? q.eq('user_id', userId) : q.eq('guest_id', guestId)
-    const { count, error } = await q
-    if (error) return false
-    return typeof count === 'number' && count > 0
+    const { data, error } = await db.from('cooks').select('id, started_at')
+      .eq('id', cookId).eq('user_id', userId).limit(1)
+    if (error || !Array.isArray(data)) return undefined
+    return toCook(data[0])
   } catch {
-    return false // lookup failure: behave exactly as before (count the cook)
+    return undefined
+  }
+}
+
+async function loadCookId(userId) {
+  const db = cooksClient()
+  if (!db || !userId) return null
+  try {
+    const { data, error } = await db.from('cook_sessions').select('cook_id').eq('user_id', userId).limit(1)
+    if (error || !Array.isArray(data)) return null
+    return data[0]?.cook_id || null
+  } catch {
+    return null
+  }
+}
+
+// Touches only cook_id: the saved conversation and its timestamp are untouched.
+async function saveCookId(userId, cookId) {
+  const db = cooksClient()
+  if (!db || !userId) return
+  try {
+    const { error } = await db.from('cook_sessions').upsert({ user_id: userId, cook_id: cookId }, { onConflict: 'user_id' })
+    if (error) console.error('[cook] saving the cook id failed:', error.message)
+  } catch (err) {
+    console.error('[cook] saving the cook id failed:', err.message)
   }
 }
 
@@ -631,29 +664,33 @@ function limitSpeechInstruction(kind, language) {
   return `Say this to the user now, in ${language}, warmly and naturally: "${text}"${translate} Say only that, nothing else.`
 }
 
-// Start time (ms) of this person's most recent counted cook, or null.
-async function lastCookStart(userId, guestId) {
+// This person's most recent counted cook (see findCook for the return values).
+async function lastCook(userId, guestId) {
   const db = cooksClient()
-  if (!db || (!userId && !guestId)) return null
+  if (!db || (!userId && !guestId)) return undefined
   try {
-    let q = db.from('cooks').select('started_at').order('started_at', { ascending: false }).limit(1)
+    let q = db.from('cooks').select('id, started_at').order('started_at', { ascending: false }).limit(1)
     q = userId ? q.eq('user_id', userId) : q.eq('guest_id', guestId)
     const { data, error } = await q
-    if (error || !Array.isArray(data) || data.length === 0) return null
-    const ms = new Date(data[0].started_at).getTime()
-    return Number.isFinite(ms) ? ms : null
+    if (error || !Array.isArray(data)) return undefined
+    return toCook(data[0])
   } catch {
-    return null
+    return undefined
   }
 }
 
-async function recordCook(userId, guestId) {
+// True when this cook is on record (written now, or already there).
+async function recordCook(cookId, userId, guestId) {
   const db = cooksClient()
-  if (!db || (!userId && !guestId)) return
+  if (!db || (!userId && !guestId)) return false
   try {
-    await db.from('cooks').insert(userId ? { user_id: userId } : { guest_id: guestId })
-  } catch {
-    /* counting is best-effort */
+    const { error } = await db.from('cooks').insert(userId ? { id: cookId, user_id: userId } : { id: cookId, guest_id: guestId })
+    if (!error || String(error.code) === '23505') return true
+    console.error('[cook] counting failed:', error.message)
+    return false
+  } catch (err) {
+    console.error('[cook] counting failed:', err.message)
+    return false
   }
 }
 
@@ -1269,27 +1306,38 @@ const voiceDeps = {
   loadProfile: (token) => loadProfile(token),
   loadCookState: (token) => loadCookState(token),
   loadMemory: (token) => loadMemory(token),
-  hasRecentCook: (userId, guestId) => hasRecentCook(userId, guestId),
+  findCook: (cookId, userId) => findCook(cookId, userId),
+  lastCook: (userId, guestId) => lastCook(userId, guestId),
+  loadCookId: (userId) => loadCookId(userId),
+  saveCookId: (userId, cookId) => saveCookId(userId, cookId),
   monthlyCookCount: (userId, guestId) => monthlyCookCount(userId, guestId),
-  recordCook: (userId, guestId) => recordCook(userId, guestId),
-  lastCookStart: (userId, guestId) => lastCookStart(userId, guestId),
+  recordCook: (cookId, userId, guestId) => recordCook(cookId, userId, guestId),
   realtimeUrl: (model) => realtimeUrlFor(model),
   loadCaresParents: (teenId) => loadCaresParents(teenId),
 }
 const defaultVoiceDeps = { ...voiceDeps }
 
-// Charges one free cook, at most once per SAME_COOK_WINDOW_MS per person.
-// Runs only after the user has actually spoken with Micheli (see the gate in
-// the auth handler). Serialized per person so two sessions that open together
-// cannot both pass the "recent cook?" check and charge twice.
+// Counts one cook, exactly once. Runs only after the user has actually spoken
+// with Micheli (see the gate in the auth handler). Serialized per person so two
+// sessions that open together cannot both pass the checks and count twice.
+// The monthly limit is checked again here, because a session can be opened
+// while a cook is still available and first used after it is gone.
+// Resolves to { outcome: 'counted' | 'same' | 'limit' | 'failed', cook?, used? }.
 const cookChargeChains = new Map()
-function chargeCook(userId, guestId) {
-  const key = userId ? `u:${userId}` : `g:${guestId}`
+function chargeCook({ cookId, userId, guestId, limited }) {
+  const key = cookPersonKey(userId, guestId)
   const prev = cookChargeChains.get(key) || Promise.resolve()
   const next = prev.then(async () => {
-    if (await voiceDeps.hasRecentCook(userId, guestId)) return
-    await voiceDeps.recordCook(userId, guestId)
-  }).catch(() => { /* counting is best-effort: billing must never break dinner */ })
+    const own = await voiceDeps.findCook(cookId, userId)
+    if (own) return { outcome: 'same', cook: own }
+    const last = await voiceDeps.lastCook(userId, guestId)
+    if (last && Date.now() - last.startedAt < SAME_COOK_WINDOW_MS) return { outcome: 'same', cook: last }
+    if (limited && own === null) {
+      const used = await voiceDeps.monthlyCookCount(userId, guestId)
+      if (used !== null && used >= FREE_COOKS_PER_MONTH) return { outcome: 'limit', used }
+    }
+    return { outcome: (await voiceDeps.recordCook(cookId, userId, guestId)) ? 'counted' : 'failed' }
+  }).catch(() => ({ outcome: 'failed' })) // counting must never break dinner
   cookChargeChains.set(key, next)
   next.finally(() => { if (cookChargeChains.get(key) === next) cookChargeChains.delete(key) })
   return next
@@ -1316,7 +1364,8 @@ wss.on('connection', (browserWs, req) => {
   let intentionalEnd = false // user tapped "End session" — close the cook, don't resume it
   let clientLanguage = null // explicit language pick sent by the app, if any
   let guestId = null // client-generated id for this guest's resume slot, if any
-  let cookChargePending = false // gate passed; charge the cook once the user actually speaks
+  let cookChargePending = false // this cook is not counted yet; count it once the user actually speaks
+  let cookId = null // this cook's id, the same on every connection that belongs to it
   // Free cook time limit (see FREE_COOK_MAX_MINUTES).
   let freeLimited = false // free plan, not a test session
   let cookStartMs = null // when this cook started; null until known
@@ -1423,6 +1472,24 @@ wss.on('connection', (browserWs, req) => {
     // Current apps end the cook themselves once Micheli finishes speaking.
     // Older builds ignore the frame, so close for them after a grace period.
     limitFallbackTimer = setTimeout(() => { try { browserWs.close(1000) } catch { /* already closed */ } }, 60 * 1000)
+  }
+
+  // The user just spoke in a cook that is not on record yet.
+  const countThisCook = async () => {
+    const userId = user ? user.id : null
+    const { outcome, cook, used } = await chargeCook({ cookId, userId, guestId, limited: freeLimited })
+    if (outcome === 'failed') { cookChargePending = true; return } // try again at their next words
+    if (outcome === 'same' && cook.id !== cookId) {
+      cookId = cook.id
+      await voiceDeps.saveCookId(userId, cookId)
+    }
+    if (outcome === 'limit') {
+      // The last free cook was used by another session after this one opened.
+      intentionalEnd = true
+      void clearCurrentCook()
+      try { browserWs.send(JSON.stringify({ type: 'sc.limit', used, limit: FREE_COOKS_PER_MONTH })) } catch { /* closing anyway */ }
+      browserWs.close(1000)
+    }
   }
 
   const startOpenAI = () => {
@@ -1623,11 +1690,12 @@ wss.on('connection', (browserWs, req) => {
             line = { who: 'user', text: String(msg.transcript).slice(0, 500) }
           }
           if (line && line.text.trim()) {
-            // A cook is charged only here: the first time the user really speaks
-            // with Micheli. A session that failed, or that nobody used, is free.
+            // A cook is counted only here: the first time the user really speaks
+            // with Micheli, on whichever connection that happens. A session that
+            // failed, or that nobody used, is free.
             if (line.who === 'user' && cookChargePending) {
               cookChargePending = false
-              void chargeCook(user ? user.id : null, guestId)
+              void countThisCook()
             }
             // The free cook clock starts with the cook itself.
             if (line.who === 'user' && clockPending) {
@@ -1739,17 +1807,53 @@ wss.on('connection', (browserWs, req) => {
         // signed-in user saw "Please sign in" (Nov 1 2026). Cleared right before
         // startOpenAI() instead; the queued frames replay once the session opens.
         if (intentionalEnd) { await clearCurrentCook(); return }
-        // Free-plan gate: 3 fresh cooks per month, Plus unlimited. Resumes,
-        // reconnects, a new start within SAME_COOK_WINDOW_MS of the last counted
-        // cook, and verified test sessions never charge a cook. Any
-        // lookup failure fails open - billing must never break dinner.
+        // Which cook is this, and is it on record yet? Coming back (a resume or a
+        // reconnect) is only free when the cook it continues was already counted.
+        // Before Dec 23 2026 every return was assumed counted, so a cook whose
+        // first connection dropped after the greeting was never counted at all.
         const cookUserId = user ? user.id : null
-        let continuingCook = isReconnect || !!cookState
-        if (!isTestSession && !continuingCook && (user || guestId)) {
-          continuingCook = await voiceDeps.hasRecentCook(cookUserId, guestId)
-          if (!continuingCook) {
-            const plan = profile && profile.plan === 'plus' ? 'plus' : 'free'
-            if (plan !== 'plus') {
+        const isPlus = !!(profile && profile.plan === 'plus')
+        // How long after it began a free cook can still be returned to: its time
+        // limit, plus the resume window only if it was left open (not ended).
+        const freeCookSpan = FREE_COOK_MAX_MINUTES * cookMinuteMs + (cookState ? RESUME_WINDOW_MS : 0)
+        // Free cook time limit: Plus users and verified test sessions are never limited.
+        freeLimited = !isTestSession && !isPlus && !!(user || guestId)
+        if (freeLimited) activeModel = REALTIME_MODEL_FREE
+        if (!isTestSession && (user || guestId)) {
+          let counted = null // the counted cook this session belongs to; undefined = could not tell
+          const storedId = isReconnect || cookState ? await voiceDeps.loadCookId(cookUserId) : null
+          if (storedId) {
+            cookId = storedId
+            counted = await voiceDeps.findCook(storedId, cookUserId)
+            // Past that span, a "reconnect" is a new cook, whatever the app says.
+            if (counted && freeLimited && Date.now() - counted.startedAt >= freeCookSpan) {
+              cookId = null
+              counted = null
+            }
+          } else {
+            // A fresh start soon after a counted cook began is that same cook. A
+            // return with no saved id (a cook from before ids) gets the full span.
+            const span = isReconnect || cookState ? freeCookSpan : SAME_COOK_WINDOW_MS
+            const last = await voiceDeps.lastCook(cookUserId, guestId)
+            counted = last && Date.now() - last.startedAt >= span ? null : last
+          }
+          if (counted) {
+            cookId = counted.id
+            // The same cook continues: keep its clock, never reset it.
+            if (freeLimited) {
+              if (timeLimitedCooks.get(cookPersonKey(cookUserId, guestId)) === counted.startedAt) {
+                // Final message already delivered for this cook: straight to the upgrade screen.
+                try { browserWs.send(JSON.stringify({ type: 'sc.time_limit', minutes: FREE_COOK_MAX_MINUTES })) } catch { /* closing anyway */ }
+                browserWs.close(1000)
+                return
+              }
+              cookStartMs = counted.startedAt
+            }
+          } else {
+            // Free-plan gate: 3 cooks per month, Plus unlimited. Applies to every
+            // cook that is not on record, reconnecting or not. A lookup failure
+            // fails open - billing must never break dinner.
+            if (freeLimited && counted === null) {
               const used = await voiceDeps.monthlyCookCount(cookUserId, guestId)
               if (used !== null && used >= FREE_COOKS_PER_MONTH) {
                 try { browserWs.send(JSON.stringify({ type: 'sc.limit', used, limit: FREE_COOKS_PER_MONTH })) } catch { /* closing anyway */ }
@@ -1757,27 +1861,14 @@ wss.on('connection', (browserWs, req) => {
                 return
               }
             }
-            // Not charged yet: only once the user actually talks with Micheli
+            if (!cookId) cookId = randomUUID()
+            // Not counted yet: only once the user actually talks with Micheli
             // (see the transcript capture in startOpenAI). Nov 8 2026: a cook
             // charged here, at connect, was lost to a session that never worked.
             cookChargePending = true
           }
-        }
-        // Free cook time limit: Plus users and verified test sessions are never limited.
-        freeLimited = !isTestSession && !(profile && profile.plan === 'plus') && !!(user || guestId)
-        if (freeLimited) activeModel = REALTIME_MODEL_FREE
-        if (freeLimited && continuingCook) {
-          // The same cook continues: keep its clock, never reset it.
-          const start = await voiceDeps.lastCookStart(cookUserId, guestId)
-          if (start !== null && Date.now() - start < FREE_COOK_MAX_MINUTES * cookMinuteMs + RESUME_WINDOW_MS) {
-            if (timeLimitedCooks.get(cookPersonKey(cookUserId, guestId)) === start) {
-              // Final message already delivered for this cook: straight to the upgrade screen.
-              try { browserWs.send(JSON.stringify({ type: 'sc.time_limit', minutes: FREE_COOK_MAX_MINUTES })) } catch { /* closing anyway */ }
-              browserWs.close(1000)
-              return
-            }
-            cookStartMs = start
-          }
+          // Saved before Micheli says a word, so a drop at any point finds it.
+          if (cookId !== storedId) await voiceDeps.saveCookId(cookUserId, cookId)
         }
         clockPending = freeLimited && cookStartMs === null
         authInFlight = false
