@@ -18,7 +18,9 @@ import { FAQPage } from './pages/FAQ'
 import { PricingPage } from './pages/Pricing'
 
 export default function App() {
-  const { authed, session, loading } = useAuth()
+  const { authed, session, loading, profileStatus } = useAuth()
+  // Leave sign-in only once the server has confirmed the profile.
+  const profileReady = profileStatus === 'ready'
 
   // sharechef://open/<path> — App Store In-App Events and any other link
   // that should land on a specific screen. Allowed paths live in
@@ -61,8 +63,8 @@ export default function App() {
           /signup bounced straight back home and the only way in was a nav button
           that sits under the phone status bar. Only a REAL session redirects now —
           a guest can always reach the sign-in page by URL or by any link. */}
-      <Route path="/login" element={session ? <Navigate to="/" replace /> : <LoginPage />} />
-      <Route path="/signup" element={session ? <Navigate to="/" replace /> : <SignupPage />} />
+      <Route path="/login" element={session && profileReady ? <Navigate to="/" replace /> : <LoginPage />} />
+      <Route path="/signup" element={session && profileReady ? <Navigate to="/" replace /> : <SignupPage />} />
       <Route path="/reset" element={<ResetPasswordPage />} />
       <Route element={<Layout />}>
         <Route path="/about" element={<AboutPage />} />
