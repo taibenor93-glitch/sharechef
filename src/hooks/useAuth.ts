@@ -2,17 +2,12 @@ import { useEffect, useState } from 'react'
 import type { Session } from '@supabase/supabase-js'
 import { supabase } from '../lib/supabaseClient'
 import { guardInstallChannel } from '../lib/installGuard'
+import { makeEnsureProfile, type PendingProfile } from '../lib/ensureProfile'
 
 const GUEST_KEY = 'sharechef_guest'
 const PENDING_PROFILE_KEY = 'sharechef_pending_profile'
 
-export interface PendingProfile {
-  glutenFree: boolean
-  dairyFree: boolean
-  kosher: boolean
-  celiac: boolean
-  allergies: string[]
-}
+export type { PendingProfile }
 
 /** Called from Signup.tsx to hold the chosen dietary answers until a real session exists. */
 export function stashPendingProfile(data: PendingProfile): void {
@@ -23,39 +18,37 @@ export function stashPendingProfile(data: PendingProfile): void {
   }
 }
 
-/** Creates a profiles row for this user if one doesn't exist yet, using any stashed
- *  signup answers (or defaults if none are found — e.g. confirmed on another device). */
-async function ensureProfile(userId: string): Promise<void> {
-  const { data: existing, error: selErr } = await supabase
-    .from('profiles')
-    .select('id')
-    .eq('id', userId)
-    .maybeSingle()
-  if (selErr || existing) return
-
-  let pending: Partial<PendingProfile> = {}
-  try {
-    const raw = localStorage.getItem(PENDING_PROFILE_KEY)
-    if (raw) pending = JSON.parse(raw)
-  } catch {
-    /* ignore parse errors */
-  }
-
-  await supabase.from('profiles').insert({
-    id: userId,
-    gluten_free: pending.glutenFree ?? false,
-    dairy_free: pending.dairyFree ?? false,
-    kosher: pending.kosher ?? false,
-    celiac: pending.celiac ?? false,
-    allergies: pending.allergies ?? [],
-  })
-
-  try {
-    localStorage.removeItem(PENDING_PROFILE_KEY)
-  } catch {
-    /* ignore storage errors */
-  }
-}
+/** Creates a profiles row for this user once, using any stashed signup answers
+ *  (or defaults if none are found, e.g. confirmed on another device). Every
+ *  sign-in event calls this; calls for the same user share one attempt. */
+const ensureProfile = makeEnsureProfile({
+  async exists(userId) {
+    const { data, error } = await supabase.from('profiles').select('id').eq('id', userId).maybeSingle()
+    if (error) throw error
+    return !!data
+  },
+  async insert(row) {
+    const { error } = await supabase.from('profiles').insert(row)
+    if (!error) return 'inserted'
+    if (error.code === '23505') return 'duplicate'
+    throw error
+  },
+  readPending() {
+    try {
+      const raw = localStorage.getItem(PENDING_PROFILE_KEY)
+      return raw ? JSON.parse(raw) : {}
+    } catch {
+      return {}
+    }
+  },
+  clearPending() {
+    try {
+      localStorage.removeItem(PENDING_PROFILE_KEY)
+    } catch {
+      /* ignore storage errors */
+    }
+  },
+})
 
 /** Turn guest mode on/off and notify all useAuth listeners. */
 export function setGuest(on: boolean): void {
