@@ -2,6 +2,9 @@ import { useEffect, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import type { Session } from '@supabase/supabase-js'
 import { supabase } from '../lib/supabaseClient'
+import { ensureProfileFor, useAuth } from '../hooks/useAuth'
+import { finishCodeSignIn } from '../lib/profileGate'
+import { ProfileSetup } from './ProfileSetup'
 
 // Sign in or sign up with a one-time code sent by email. No password.
 // Needs the Supabase "Magic Link" (and "Confirm signup") email templates to
@@ -47,6 +50,7 @@ export function EmailCodeForm({ mode, children, onBeforeSend, onSignedIn }: Prop
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [wait, setWait] = useState(0)
+  const { session, profileStatus, retryProfile } = useAuth()
 
   useEffect(() => {
     if (wait <= 0) return
@@ -93,16 +97,34 @@ export function EmailCodeForm({ mode, children, onBeforeSend, onSignedIn }: Prop
     setBusy(true)
     setError(null)
     const { data, error } = await supabase.auth.verifyOtp({ email, token, type: 'email' })
-    setBusy(false)
     if (error) {
+      setBusy(false)
       return setError(
         /expired|invalid/i.test(error.message)
           ? 'That code did not work or has expired. Tap "Send a new code" and use the newest email.'
           : error.message
       )
     }
-    writePending(null)
-    onSignedIn(data.session ?? null)
+    // Code accepted. The fridge waits until the server confirms the profile;
+    // on failure this screen stays, with Retry, and the user stays signed in.
+    const signedIn = data.session ?? null
+    await finishCodeSignIn(() => ensureProfileFor(signedIn), () => {
+      writePending(null)
+      onSignedIn(signedIn)
+    })
+    setBusy(false)
+  }
+
+  const onRetryProfile = () => {
+    void finishCodeSignIn(() => retryProfile(), () => {
+      writePending(null)
+      onSignedIn(session)
+    })
+  }
+
+  // Signed in, profile not confirmed yet (also after an app reload).
+  if (session && profileStatus !== 'ready') {
+    return <ProfileSetup status={profileStatus} onRetry={onRetryProfile} />
   }
 
   if (step === 'code') {

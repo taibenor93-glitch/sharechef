@@ -46,6 +46,7 @@ app.post('/api/events', express.json({ limit: '2kb' }), async (req, res) => {
       const u = await verifyUser(token)
       if (!u) return res.status(401).json({ error: 'invalid token' })
       verifiedUserId = u.id
+      await ensureProfileRow(u.id, token)
     }
     // identity_linked is meaningless without a verified account.
     if (req.body?.event === 'identity_linked' && !verifiedUserId) {
@@ -229,6 +230,7 @@ app.post('/api/account/delete', express.json({ limit: '1kb' }), async (req, res)
       console.error('[account] deletion failed at step:', result.step) // step name only — no ids, no secrets
       return res.status(503).json({ error: 'deletion failed, retry' })
     }
+    knownProfiles.delete(user.id)
     return res.status(200).json({ deleted: true })
   } catch (err) {
     console.error('[account] endpoint error:', err.message)
@@ -785,6 +787,72 @@ async function storePlan(userId, plan, token) {
   }
 }
 
+// ── Profile row on sign-in ───────────────────────────────────────────────────
+// Dec 25 2026: 6 of 13 new users had an auth user but no profiles row. The app
+// inserted the row itself, once, and nothing ever tried again when that insert
+// never committed. Now the server creates the row on any signed-in request.
+// Insert only (ON CONFLICT DO NOTHING): an existing row, with its diet and
+// allergy settings and its plan, is never changed. No other table is touched,
+// so the free-cook count is not affected.
+const knownProfiles = new Set() // user ids confirmed to have a row (per process)
+let profileUserVerifier = (token) => verifyUser(token) // seam for offline tests
+
+function cleanDiet(raw) {
+  const d = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const allergies = Array.isArray(d.allergies)
+    ? d.allergies
+      .filter((a) => typeof a === 'string')
+      .map((a) => a.trim().slice(0, 60))
+      .filter(Boolean)
+      .slice(0, 20)
+    : []
+  return {
+    gluten_free: d.glutenFree === true,
+    dairy_free: d.dairyFree === true,
+    kosher: d.kosher === true,
+    celiac: d.celiac === true,
+    allergies,
+  }
+}
+
+// Resolves to { ok, created }. Never throws.
+async function ensureProfileRow(userId, token, diet) {
+  if (!userId) return { ok: false, created: false }
+  if (knownProfiles.has(userId)) return { ok: true, created: false }
+  try {
+    const client = userWriteClient(token)
+    if (!client) return { ok: false, created: false }
+    const { data, error } = await client
+      .from('profiles')
+      .upsert({ id: userId, ...cleanDiet(diet) }, { onConflict: 'id', ignoreDuplicates: true })
+      .select('id')
+    if (error) {
+      console.error(`[profile] ensure failed for ${userId}:`, error.message)
+      return { ok: false, created: false }
+    }
+    knownProfiles.add(userId)
+    const created = Array.isArray(data) && data.length > 0
+    if (created) console.log(`[profile] created for ${userId}`)
+    return { ok: true, created }
+  } catch (err) {
+    console.error(`[profile] ensure threw for ${userId}:`, err.message)
+    return { ok: false, created: false }
+  }
+}
+
+// POST /api/profile/ensure  (Authorization: Bearer <supabase access token>)
+// Body: { diet?: { glutenFree, dairyFree, kosher, celiac, allergies } } from signup.
+// The app waits for { ok: true } before it shows the fridge.
+app.post('/api/profile/ensure', express.json({ limit: '4kb' }), async (req, res) => {
+  const auth = req.headers.authorization || ''
+  const token = auth.startsWith('Bearer ') ? auth.slice(7) : null
+  const user = token ? await profileUserVerifier(token) : null
+  if (!user) return res.status(401).json({ ok: false, error: 'sign in required' })
+  const r = await ensureProfileRow(user.id, token, req.body?.diet)
+  if (!r.ok) return res.status(503).json({ ok: false, error: 'profile store unavailable' })
+  return res.json({ ok: true, created: r.created })
+})
+
 // POST /api/plus/sync  (Authorization: Bearer <supabase access token>)
 // Re-checks RevenueCat for the signed-in user and writes profiles.plan.
 // Only ever reports a plan it actually STORED — the client treats this answer
@@ -795,6 +863,7 @@ app.post('/api/plus/sync', async (req, res) => {
   const token = auth.startsWith('Bearer ') ? auth.slice(7) : null
   const user = await plusUserVerifier(token)
   if (!user) return res.status(401).json({ error: 'unauthorized' })
+  await ensureProfileRow(user.id, token)
   let plan
   try {
     plan = await plusRevenueCatPlan(user.id)
@@ -955,7 +1024,10 @@ app.post('/api/recipe/generate', async (req, res) => {
   const userToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null
   if (userToken) {
     const reqUser = await verifyUser(userToken)
-    if (reqUser) profileRules = dietaryRules(await loadProfile(userToken))
+    if (reqUser) {
+      await ensureProfileRow(reqUser.id, userToken)
+      profileRules = dietaryRules(await loadProfile(userToken))
+    }
   }
 
   try {
@@ -1037,6 +1109,7 @@ app.post('/api/recipe/from-cook', async (req, res) => {
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null
   const reqUser = token ? await cookUserVerifier(token) : null
   if (!reqUser) return res.status(401).json({ error: 'sign in required' })
+  await ensureProfileRow(reqUser.id, token)
   const { lines, error } = validateCookLines(req.body?.lines)
   if (error) return res.status(400).json({ error })
   if (cookRecipeRateLimited(reqUser.id)) return res.status(429).json({ error: 'rate limited' })
@@ -1303,6 +1376,7 @@ const wss = new WebSocketServer({ server, path: '/ws/realtime' })
 // cooks table (see tests/cook-charge.test.mjs). Production never changes these.
 const voiceDeps = {
   verifyUser: (token) => verifyUser(token),
+  ensureProfile: (userId, token) => ensureProfileRow(userId, token),
   loadProfile: (token) => loadProfile(token),
   loadCookState: (token) => loadCookState(token),
   loadMemory: (token) => loadMemory(token),
@@ -1782,6 +1856,8 @@ wss.on('connection', (browserWs, req) => {
         user = await voiceDeps.verifyUser(parsed.token)
         if (user) {
           authToken = parsed.token
+          // A missing profiles row is created before it is read (never throws).
+          await voiceDeps.ensureProfile(user.id, parsed.token)
           let caresParents = []
           ;[profile, cookState, memory, caresParents] = await Promise.all([
             voiceDeps.loadProfile(parsed.token),
@@ -1986,4 +2062,8 @@ export const __test = {
   clearCookState,
   writeMemory,
   resetVoiceSeams() { Object.assign(voiceDeps, defaultVoiceDeps) },
+  FREE_COOKS_PER_MONTH,
+  setProfileSeams({ verifyUser: v }) { if (v) profileUserVerifier = v },
+  resetProfileSeams() { profileUserVerifier = (token) => verifyUser(token) },
+  resetKnownProfiles() { knownProfiles.clear() },
 }
