@@ -131,6 +131,7 @@ input::placeholder { color: var(--muted); }
 .btn:disabled { opacity: .55; cursor: not-allowed; }
 .btn-primary { background: linear-gradient(180deg, var(--amber-2), var(--amber)); color: #2b152d; }
 .btn-primary:hover:not(:disabled) { filter: brightness(1.05); }
+.btn-apple { background: #fff; color: #000; }
 .btn-ghost { background: var(--panel); color: var(--ink); border-color: var(--border); }
 .btn-ghost:hover:not(:disabled) { background: var(--panel-2); }
 .btn-danger { background: rgba(229, 115, 104, 0.14); color: var(--danger); border-color: rgba(229, 115, 104, 0.35); }

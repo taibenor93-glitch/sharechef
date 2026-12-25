@@ -2,6 +2,8 @@ import { useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { stashPendingProfile } from '../hooks/useAuth'
 import { EmailCodeForm } from '../components/EmailCodeForm'
+import { AppleSignInButton } from '../components/AppleSignInButton'
+import { isNewAccount, needsDietQuestions } from '../lib/appleSignInFlow'
 import { track } from '../lib/events'
 
 export function SignupPage() {
@@ -14,13 +16,14 @@ export function SignupPage() {
   const [allergiesDraft, setAllergiesDraft] = useState('')
 
   // Saved before the code is sent; the profile is created on first sign-in.
-  const stashAnswers = () => {
+  const readAnswers = () => {
     const allergies = allergiesDraft
       .split(',')
       .map((x) => x.trim())
       .filter(Boolean)
-    stashPendingProfile({ glutenFree, dairyFree, kosher, celiac, allergies })
+    return { glutenFree, dairyFree, kosher, celiac, allergies }
   }
+  const stashAnswers = () => stashPendingProfile(readAnswers())
 
   return (
     <div className="auth-wrap">
@@ -31,6 +34,15 @@ export function SignupPage() {
           <div className="auth-title">Create your kitchen</div>
           <div className="auth-sub">Save recipes and earn your Micheli Star.</div>
         </div>
+
+        <AppleSignInButton
+          onBeforeSignIn={stashAnswers}
+          onSignedIn={(session) => {
+            const isNew = isNewAccount(session.user)
+            if (isNew) track('account_created', undefined, session.access_token)
+            nav(needsDietQuestions(isNew, readAnswers()) ? '/preferences' : '/', { replace: true })
+          }}
+        />
 
         <EmailCodeForm
           mode="signup"

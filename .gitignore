@@ -15,3 +15,4 @@ tests/.compiled-deeplink/
 tests/.compiled-playback/
 tests/.compiled-webupgrade/
 tests/.compiled-installchannel/
+tests/.compiled-applesignin/

@@ -3,6 +3,9 @@ import type { FormEvent } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { supabase } from '../lib/supabaseClient'
 import { EmailCodeForm } from '../components/EmailCodeForm'
+import { AppleSignInButton } from '../components/AppleSignInButton'
+import { isNewAccount, needsDietQuestions } from '../lib/appleSignInFlow'
+import { track } from '../lib/events'
 
 export function LoginPage() {
   const nav = useNavigate()
@@ -34,6 +37,14 @@ export function LoginPage() {
           <div className="auth-sub">Sign in to cook with Micheli.</div>
         </div>
 
+        <AppleSignInButton
+          onSignedIn={(session) => {
+            // Someone new can start here too: ask about allergies before cooking.
+            const isNew = isNewAccount(session.user)
+            if (isNew) track('account_created', undefined, session.access_token)
+            nav(needsDietQuestions(isNew, null) ? '/preferences' : '/', { replace: true })
+          }}
+        />
         {!usePassword && (
           <EmailCodeForm mode="signin" onSignedIn={() => nav('/', { replace: true })} />
         )}
