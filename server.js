@@ -589,6 +589,25 @@ async function monthlyCookCount(userId, guestId) {
   }
 }
 
+// Only look for a courtesy cook when the standard monthly allowance is full.
+// Opening a session previews the credit. First speech claims it atomically.
+async function tryBonusCook(userId, cookId = null) {
+  if (!userId) return false
+  const db = cooksClient()
+  if (!db) return false
+  try {
+    const { data, error } = await db.rpc('try_bonus_cook', {
+      p_user_id: userId, p_cook_id: cookId, p_base_limit: FREE_COOKS_PER_MONTH,
+    })
+    if (error) throw error
+    return data === true
+  } catch {
+    // A missing migration or unavailable RPC never grants extra sessions.
+    console.warn('[cook] bonus check unavailable')
+    return false
+  }
+}
+
 // A new connection within this window of the same person's last counted cook is
 // the SAME cook (a dropped first handshake, an app relaunch, a quick restart),
 // never a second one. 19 of 80 cook starts (Oct 30 2026) came within 3 minutes
@@ -1310,6 +1329,7 @@ const voiceDeps = {
   lastCook: (userId, guestId) => lastCook(userId, guestId),
   loadCookId: (userId) => loadCookId(userId),
   saveCookId: (userId, cookId) => saveCookId(userId, cookId),
+  tryBonusCook,
   monthlyCookCount: (userId, guestId) => monthlyCookCount(userId, guestId),
   recordCook: (cookId, userId, guestId) => recordCook(cookId, userId, guestId),
   realtimeUrl: (model) => realtimeUrlFor(model),
@@ -1334,7 +1354,12 @@ function chargeCook({ cookId, userId, guestId, limited }) {
     if (last && Date.now() - last.startedAt < SAME_COOK_WINDOW_MS) return { outcome: 'same', cook: last }
     if (limited && own === null) {
       const used = await voiceDeps.monthlyCookCount(userId, guestId)
-      if (used !== null && used >= FREE_COOKS_PER_MONTH) return { outcome: 'limit', used }
+      if (used !== null && used >= FREE_COOKS_PER_MONTH) {
+        if (used === FREE_COOKS_PER_MONTH && userId && await voiceDeps.tryBonusCook(userId, cookId)) {
+          return { outcome: 'counted' } // RPC already inserted this cook.
+        }
+        return { outcome: 'limit', used }
+      }
     }
     return { outcome: (await voiceDeps.recordCook(cookId, userId, guestId)) ? 'counted' : 'failed' }
   }).catch(() => ({ outcome: 'failed' })) // counting must never break dinner
@@ -1855,7 +1880,9 @@ wss.on('connection', (browserWs, req) => {
             // fails open - billing must never break dinner.
             if (freeLimited && counted === null) {
               const used = await voiceDeps.monthlyCookCount(cookUserId, guestId)
-              if (used !== null && used >= FREE_COOKS_PER_MONTH) {
+              const hasBonus = used === FREE_COOKS_PER_MONTH && cookUserId &&
+                await voiceDeps.tryBonusCook(cookUserId)
+              if (used !== null && used >= FREE_COOKS_PER_MONTH && !hasBonus) {
                 try { browserWs.send(JSON.stringify({ type: 'sc.limit', used, limit: FREE_COOKS_PER_MONTH })) } catch { /* closing anyway */ }
                 browserWs.close(1000)
                 return

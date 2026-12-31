@@ -33,6 +33,17 @@ const pg = http.createServer((req, res) => {
     const q = url.searchParams
     if (table === 'cooks' && slowCooks) await sleep(slowCooks)
     if (noCookIdColumn && ((q.get('select') || '').includes('cook_id') || body.includes('cook_id'))) return reply(400, { code: '42703', message: 'column cook_id does not exist' })
+    if (table === 'try_bonus_cook' && req.method === 'POST') {
+      const args = JSON.parse(body)
+      const { p_user_id, p_cook_id, p_base_limit } = args
+      if (db.bonusOffline) return reply(503, { message: 'unavailable' })
+      if (p_user_id !== db.bonus || p_base_limit !== 3) return reply(200, false)
+      if (p_cook_id !== null) {
+        db.bonus = null
+        db.cooks.push({ id: p_cook_id, user_id: p_user_id, started_at: new Date().toISOString() })
+      }
+      return reply(200, true)
+    }
     if (req.method === 'POST') {
       const row = JSON.parse(body)
       if (table === 'cooks') {
@@ -147,6 +158,33 @@ console.log('\n-- Plus')
 
 console.log('\n-- If the new database column is missing')
 { reset(); noCookIdColumn = true; const a = await open(); await a.micheli(); await a.drop(); const b = await open({ isReconnect: true }); await b.user(); check('cooking still works', b.talked() && !b.blocked()); await b.end(); is('...and still counts once', 1) }
+
+console.log('\n-- One-time courtesy cook')
+{
+  reset(); db.bonus = U; past(2, 120)
+  const a = await open(); await a.user(); await a.end()
+  check('regular third cook preserves the extra', db.bonus === U && cooks().length === 3)
+  minutesPass(30)
+  const b = await open(); await b.micheli(); await b.drop()
+  check('a greeting and dropped call do not redeem', b.talked() && db.bonus === U && cooks().length === 3)
+  const c = await open({ isReconnect: true }); await c.user(); await c.user(); await c.drop()
+  check('fourth cook redeems once at first speech', db.bonus === null && cooks().length === 4)
+  const d = await open({ isReconnect: true }); await d.user(); await d.end()
+  check('resume of bonus cook does not count twice', d.talked() && !d.blocked() && cooks().length === 4)
+  minutesPass(40)
+  const e = await open()
+  check('no fifth cook', e.blocked() && !e.talked())
+  db.cooks = []; past(3, 120)
+  check('no new bonus next month', (await open()).blocked())
+}
+{ reset(); db.bonus = uuid(); past(3, 120); check('other account cannot borrow a bonus', (await open()).blocked()) }
+{ reset(); db.bonus = U; db.bonusOffline = true; past(3, 120); check('failed lookup preserves credit', (await open()).blocked() && db.bonus === U) }
+{ reset(); db.bonus = U; plan = 'plus'; past(3, 120); const a = await open(); await a.user(); await a.end(); check('Plus does not consume bonus', db.bonus === U && cooks().length === 4) }
+{
+  reset(); db.bonus = U; past(3, 120); const a = await open(); const b = await open()
+  await Promise.all([a.user(), b.user()]); await a.drop(); await b.end()
+  check('overlapping starts record only one bonus cook', cooks().length === 4 && db.bonus === null)
+}
 
 const failed = results.filter((r) => !r.pass)
 console.log(`\n${results.length - failed.length}/${results.length} passed`)
