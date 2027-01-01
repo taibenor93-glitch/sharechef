@@ -28,8 +28,12 @@ export function SignupPage() {
         <div className="auth-hero">
           <div className="auth-logo">ShareChef</div>
           <div className="spacer" />
-          <div className="auth-title">Create your kitchen</div>
-          <div className="auth-sub">Save recipes and earn your Micheli Star.</div>
+          <div className="auth-title">Meet Micheli, your personal chef</div>
+          <div className="auth-sub">
+            She is an AI chef who talks with you while you cook. Tell her what you already have at home, and she guides you through dinner step by step, hands free and out loud.
+          </div>
+          <div className="spacer" />
+          <div className="auth-sub">3 free cooks every month. Each free cook is up to 25 minutes.</div>
         </div>
 
         <EmailCodeForm

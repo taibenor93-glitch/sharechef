@@ -146,6 +146,11 @@ export function EmailCodeForm({ mode, children, onBeforeSend, onSignedIn }: Prop
 
   return (
     <form className="card stack" onSubmit={onSubmitEmail}>
+      {mode === 'signup' && (
+        <div className="muted" style={{ fontSize: 14 }}>
+          Enter your email and we will send you a code. No password needed.
+        </div>
+      )}
       <div className="field">
         <label className="label">Email</label>
         <input
@@ -160,11 +165,13 @@ export function EmailCodeForm({ mode, children, onBeforeSend, onSignedIn }: Prop
       {children}
       {error && <div className="alert alert-error">{error}</div>}
       <button className="btn btn-primary btn-block" disabled={busy}>
-        {busy ? 'Sending…' : 'Email me a code'}
+        {busy ? 'Sending…' : mode === 'signup' ? 'Email me my code' : 'Email me a code'}
       </button>
-      <div className="muted" style={{ fontSize: 13, textAlign: 'center' }}>
-        No password needed. We email you a code each time you sign in.
-      </div>
+      {mode === 'signin' && (
+        <div className="muted" style={{ fontSize: 13, textAlign: 'center' }}>
+          No password needed. We email you a code each time you sign in.
+        </div>
+      )}
     </form>
   )
 }
